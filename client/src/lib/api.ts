@@ -1,4 +1,4 @@
-import type { ChallengeLevel, ChallengeResult, CriteriaEvaluation, SandboxScenario, QualityDimension } from './types';
+import type { ChallengeLevel, ChallengeResult, CriteriaEvaluation, SandboxScenario, QualityDimension, ModelOption } from './types';
 import { getAPISettings } from './storage';
 import { matchSynonyms } from './synonyms';
 import { preValidateSandboxSubmission, postValidateLLMResponse, hasEnoughRealWords } from './content-moderation';
@@ -105,6 +105,33 @@ function handleHttpError(status: number): APIError {
   return new APIError(err.errorType, err.userMessage);
 }
 
+// Newer models (Anthropic Opus 4.7+/Fable 5, OpenAI o-series) reject `temperature` with a
+// 400. We want temperature 0 for a deterministic judge on the models that accept it, but we
+// can't predict which do — so we try with it, and on a sampling-related 400 we drop it, retry
+// once, and remember the model so later calls skip it. Keeps model selection fully generic:
+// no code change when a new model lands.
+const TEMP_UNSUPPORTED_KEY = 'aiQualityLab_tempUnsupported';
+
+function modelRejectsTemperature(model: string): boolean {
+  try {
+    const list = JSON.parse(sessionStorage.getItem(TEMP_UNSUPPORTED_KEY) || '[]');
+    return Array.isArray(list) && list.includes(model);
+  } catch {
+    return false;
+  }
+}
+
+function rememberModelRejectsTemperature(model: string): void {
+  try {
+    const list = JSON.parse(sessionStorage.getItem(TEMP_UNSUPPORTED_KEY) || '[]');
+    const set = new Set<string>(Array.isArray(list) ? list : []);
+    set.add(model);
+    sessionStorage.setItem(TEMP_UNSUPPORTED_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // sessionStorage unavailable — degrade silently; we'll just retry each time.
+  }
+}
+
 async function callLLM(systemPrompt: string, userPrompt: string): Promise<string> {
   const settings = getAPISettings();
   if (!settings) throw new APIError('AUTH_ERROR', 'No API key configured. Add your key in Settings.');
@@ -112,11 +139,16 @@ async function callLLM(systemPrompt: string, userPrompt: string): Promise<string
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 30000);
 
-  try {
-    let response: Response;
-
+  const sendRequest = (includeTemperature: boolean): Promise<Response> => {
     if (settings.provider === 'anthropic') {
-      response = await fetch('https://api.anthropic.com/v1/messages', {
+      const body: Record<string, unknown> = {
+        model: settings.model,
+        max_tokens: 2000,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }],
+      };
+      if (includeTemperature) body.temperature = 0;
+      return fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -124,33 +156,50 @@ async function callLLM(systemPrompt: string, userPrompt: string): Promise<string
           'anthropic-version': '2023-06-01',
           'anthropic-dangerous-direct-browser-access': 'true',
         },
-        body: JSON.stringify({
-          model: settings.model,
-          max_tokens: 2000,
-          temperature: 0,
-          system: systemPrompt,
-          messages: [{ role: 'user', content: userPrompt }],
-        }),
+        body: JSON.stringify(body),
         signal: controller.signal,
       });
-    } else {
-      response = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${settings.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: settings.model,
-          max_tokens: 2000,
-          temperature: 0,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-        }),
-        signal: controller.signal,
-      });
+    }
+    const body: Record<string, unknown> = {
+      model: settings.model,
+      max_tokens: 2000,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    };
+    if (includeTemperature) body.temperature = 0;
+    return fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${settings.apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  };
+
+  try {
+    let includeTemperature = !modelRejectsTemperature(settings.model);
+    let response = await sendRequest(includeTemperature);
+
+    // A 400 that mentions temperature means this model doesn't accept sampling params.
+    // Drop temperature, remember the model, and retry once.
+    if (!response.ok && response.status === 400 && includeTemperature) {
+      let detail = '';
+      try {
+        detail = await response.text();
+      } catch {
+        // ignore — fall through to generic 400 handling below
+      }
+      if (/temperature|top_p|top_k|sampling/i.test(detail)) {
+        rememberModelRejectsTemperature(settings.model);
+        includeTemperature = false;
+        response = await sendRequest(false);
+      } else {
+        throw handleHttpError(400);
+      }
     }
 
     clearTimeout(timeoutId);
@@ -189,6 +238,72 @@ async function callLLM(systemPrompt: string, userPrompt: string): Promise<string
     }
 
     throw new APIError('NETWORK_ERROR', 'Network error. Check your internet connection and try again.');
+  }
+}
+
+/**
+ * Fetch the list of models the user's key can access from the provider's /v1/models endpoint.
+ * Lets the model picker stay current without code changes. OpenAI's list is noisy (embeddings,
+ * audio, image models), so we filter to chat-capable ids; Anthropic's list is already clean.
+ */
+export async function fetchModels(provider: 'openai' | 'anthropic', apiKey: string): Promise<ModelOption[]> {
+  if (!apiKey.trim()) {
+    throw new APIError('AUTH_ERROR', 'Enter your API key first.');
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    let response: Response;
+    if (provider === 'anthropic') {
+      response = await fetch('https://api.anthropic.com/v1/models?limit=100', {
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true',
+        },
+        signal: controller.signal,
+      });
+    } else {
+      response = await fetch('https://api.openai.com/v1/models', {
+        headers: { 'Authorization': `Bearer ${apiKey}` },
+        signal: controller.signal,
+      });
+    }
+
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      throw handleHttpError(response.status);
+    }
+
+    const data = await response.json();
+    const raw: Array<{ id: string; display_name?: string }> = data?.data ?? [];
+
+    if (provider === 'anthropic') {
+      return raw
+        .map((m) => ({ id: m.id, label: m.display_name || m.id }))
+        .sort((a, b) => a.label.localeCompare(b.label));
+    }
+
+    // OpenAI: keep chat-capable models only. Match the gpt-* and o-series families, drop
+    // non-chat variants (audio/realtime/transcribe/tts/image/search/embedding).
+    const isChatModel = (id: string) =>
+      (/^(gpt-|o\d|chatgpt-)/.test(id)) &&
+      !/(audio|realtime|transcribe|tts|image|search|embedding|moderation)/.test(id);
+
+    return raw
+      .filter((m) => isChatModel(m.id))
+      .map((m) => ({ id: m.id, label: m.id }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  } catch (error) {
+    clearTimeout(timeoutId);
+    if (error instanceof APIError) throw error;
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new APIError('TIMEOUT', 'Request timed out fetching models. Try again.');
+    }
+    throw new APIError('NETWORK_ERROR', 'Could not fetch models. Check your connection and key.');
   }
 }
 

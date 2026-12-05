@@ -27,8 +27,8 @@ import {
   clearProgress,
 } from "@/lib/storage";
 import { useToast } from "@/hooks/use-toast";
-import { testAPIConnection } from "@/lib/api";
-import { MODEL_FOR_PROVIDER } from "@/lib/types";
+import { testAPIConnection, fetchModels } from "@/lib/api";
+import { DEFAULT_MODELS, DEFAULT_MODEL_ID, type ModelOption } from "@/lib/types";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -45,19 +45,84 @@ export default function Settings() {
   const [apiKey, setApiKey] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
+  const [model, setModel] = useState<string>(DEFAULT_MODEL_ID.anthropic);
+  const [customModel, setCustomModel] = useState("");
+  const [models, setModels] = useState<ModelOption[]>(DEFAULT_MODELS.anthropic);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelsError, setModelsError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<{
     success: boolean;
     message: string;
   } | null>(null);
   const { toast } = useToast();
 
+  // A hand-typed id wins over the dropdown — lets the user run a model that isn't listed yet.
+  const effectiveModel = customModel.trim() || model;
+
+  // Make sure the selected id is always a visible option, even if it's not in the fetched list.
+  const displayModels = models.some((m) => m.id === model)
+    ? models
+    : [{ id: model, label: model }, ...models];
+
   useEffect(() => {
     const settings = getAPISettings();
     if (settings) {
       setProvider(settings.provider);
       setApiKey(settings.apiKey);
+      setModels(DEFAULT_MODELS[settings.provider]);
+      const known = DEFAULT_MODELS[settings.provider].some((m) => m.id === settings.model);
+      if (known) {
+        setModel(settings.model);
+      } else {
+        // a custom / previously-fetched id — surface it in the manual field so it round-trips
+        setModel(DEFAULT_MODEL_ID[settings.provider]);
+        setCustomModel(settings.model);
+      }
     }
   }, []);
+
+  const handleProviderChange = (next: "openai" | "anthropic") => {
+    setProvider(next);
+    setModel(DEFAULT_MODEL_ID[next]);
+    setCustomModel("");
+    setModels(DEFAULT_MODELS[next]);
+    setModelsError(null);
+    setTestResult(null);
+  };
+
+  const handleLoadModels = async () => {
+    if (!apiKey.trim()) {
+      toast({
+        title: "Enter your API key first",
+        description: "The model list is fetched from your provider using your key.",
+        variant: "destructive",
+      });
+      return;
+    }
+    setLoadingModels(true);
+    setModelsError(null);
+    try {
+      const fetched = await fetchModels(provider, apiKey);
+      // Merge the built-in defaults with the live list, defaults first, deduped by id.
+      const seen = new Set<string>();
+      const merged: ModelOption[] = [];
+      for (const m of [...DEFAULT_MODELS[provider], ...fetched]) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          merged.push(m);
+        }
+      }
+      setModels(merged);
+      toast({
+        title: "Models loaded",
+        description: `${fetched.length} model${fetched.length === 1 ? "" : "s"} available on your key.`,
+      });
+    } catch (error) {
+      setModelsError(error instanceof Error ? error.message : "Could not load models.");
+    } finally {
+      setLoadingModels(false);
+    }
+  };
 
   const handleSave = () => {
     if (!apiKey.trim()) {
@@ -69,7 +134,7 @@ export default function Settings() {
       return;
     }
 
-    setAPISettings({ provider, model: MODEL_FOR_PROVIDER[provider].id, apiKey });
+    setAPISettings({ provider, model: effectiveModel, apiKey });
     setTestResult(null);
 
     toast({
@@ -93,7 +158,7 @@ export default function Settings() {
     setTestResult(null);
 
     try {
-      const result = await testAPIConnection({ provider, model: MODEL_FOR_PROVIDER[provider].id, apiKey });
+      const result = await testAPIConnection({ provider, model: effectiveModel, apiKey });
       setTestResult(result);
     } catch (error) {
       setTestResult({
@@ -192,7 +257,7 @@ export default function Settings() {
                 <Select
                   value={provider}
                   onValueChange={(v) =>
-                    setProvider(v as "openai" | "anthropic")
+                    handleProviderChange(v as "openai" | "anthropic")
                   }
                 >
                   <SelectTrigger id="provider" data-testid="select-provider">
@@ -203,10 +268,58 @@ export default function Settings() {
                     <SelectItem value="anthropic">Anthropic</SelectItem>
                   </SelectContent>
                 </Select>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor="model">Model</Label>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={handleLoadModels}
+                    disabled={loadingModels || !apiKey}
+                    data-testid="button-load-models"
+                  >
+                    {loadingModels && (
+                      <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                    )}
+                    Load available models
+                  </Button>
+                </div>
+                <Select value={model} onValueChange={setModel}>
+                  <SelectTrigger id="model" data-testid="select-model">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {displayModels.map((m) => (
+                      <SelectItem key={m.id} value={m.id}>
+                        {m.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {modelsError && (
+                  <p className="text-sm text-red-600">{modelsError}</p>
+                )}
+                <div className="pt-1">
+                  <Label htmlFor="customModel" className="text-xs text-muted-foreground font-normal">
+                    Or enter a model ID manually (advanced — overrides the dropdown)
+                  </Label>
+                  <Input
+                    id="customModel"
+                    value={customModel}
+                    onChange={(e) => setCustomModel(e.target.value)}
+                    placeholder="e.g. claude-opus-4-8"
+                    autoComplete="off"
+                    className="mt-1"
+                    data-testid="input-custom-model"
+                  />
+                </div>
                 <p className="text-sm text-muted-foreground mt-1.5">
-                  Model:{" "}
+                  Using:{" "}
                   <span className="font-medium text-foreground">
-                    {MODEL_FOR_PROVIDER[provider].label}
+                    {effectiveModel}
                   </span>
                 </p>
               </div>
@@ -252,7 +365,7 @@ export default function Settings() {
                 <Info className="h-3.5 w-3.5 text-muted-foreground shrink-0 mt-0.5" />
                 <p className="text-sm text-muted-foreground">
                   Each evaluation uses{" "}
-                  {MODEL_FOR_PROVIDER[provider].label}.
+                  <span className="font-medium">{effectiveModel}</span>.
                   Monitor your usage at{" "}
                   {provider === "anthropic" ? (
                     <a

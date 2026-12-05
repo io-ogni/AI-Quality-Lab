@@ -71,9 +71,30 @@ export interface APISettings {
   model: string;
 }
 
-export const MODEL_FOR_PROVIDER: Record<'openai' | 'anthropic', { id: string; label: string }> = {
-  anthropic: { id: 'claude-sonnet-4-6', label: 'Claude Sonnet' },
-  openai: { id: 'gpt-4o', label: 'GPT-4o' },
+export interface ModelOption {
+  id: string;
+  label: string;
+}
+
+// Sensible current defaults — shown until the user fetches the live list from their
+// provider or types a custom id. NOT the only choices: Settings lets the user pick any
+// model the provider's /v1/models endpoint returns, or enter an id by hand. Kept here only
+// so the app has something usable before a fetch; this is the one place to bump a default.
+export const DEFAULT_MODELS: Record<'openai' | 'anthropic', ModelOption[]> = {
+  anthropic: [
+    { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6' },
+    { id: 'claude-opus-4-8', label: 'Claude Opus 4.8' },
+    { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5' },
+  ],
+  openai: [
+    { id: 'gpt-4o', label: 'GPT-4o' },
+    { id: 'gpt-4o-mini', label: 'GPT-4o mini' },
+  ],
+};
+
+export const DEFAULT_MODEL_ID: Record<'openai' | 'anthropic', string> = {
+  anthropic: 'claude-sonnet-4-6',
+  openai: 'gpt-4o',
 };
 
 export interface SandboxScenario {
