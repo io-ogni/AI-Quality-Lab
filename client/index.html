@@ -22,9 +22,24 @@
     <link rel="apple-touch-icon" href="/favicon.png" />
     <!-- Fonts are self-hosted (see @fontsource-variable/inter, imported in main.tsx) —
          no requests to Google, so no visitor IP leaks to Google (GDPR). -->
+      <link rel="canonical" href="https://ai-quality-lab.ioana-ognibeni.eu/" />
+    <meta property="og:url" content="https://ai-quality-lab.ioana-ognibeni.eu/" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- Pre-render content: visible until React mounts and replaces #root. Mirrors the in-app copy; keep in sync. -->
+      <main style="max-width:44rem;margin:0 auto;padding:4rem 1.5rem;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;color:inherit">
+        <h1>AI Quality Lab</h1>
+        <p>Learn to evaluate AI outputs — from defining quality criteria to diagnosing failures.</p>
+        <h2>What is this?</h2>
+        <p>A practical introduction to AI quality. For PMs who want hands-on experience before shipping AI features. Two labs. No code. No ML background needed.</p>
+        <ul>
+          <li><strong>Criteria Lab</strong> — Practice defining quality criteria across 11 dimensions. 33 guided exercises + 6 open scenarios. LLM API key required.</li>
+          <li><strong>Error Analysis Lab</strong> — Review 25 AI conversations, spot failures, and build your first failure taxonomy. No API key needed.</li>
+        </ul>
+        <p>Built by <a href="https://ioana-ognibeni.eu/">Ioana Ognibeni</a>.</p>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

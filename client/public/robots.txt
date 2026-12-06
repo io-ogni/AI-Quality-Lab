@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://ai-quality-lab.ioana-ognibeni.eu/sitemap.xml
